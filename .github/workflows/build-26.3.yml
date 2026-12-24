@@ -1,0 +1,131 @@
+name: Build LMC Recorder (26.3)
+
+# Repo me 26.3 mod source ki .zip upload/push karo -> ye khud extract karke build karega.
+on:
+  push:
+    paths:
+      - '**.zip'
+      - '.github/workflows/build-26.3.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # har zip ki sahi upload date ke liye
+
+      - name: Newest 26.3 zip ko extract karo
+        run: |
+          Z=$(git ls-files '*.zip' | while read -r f; do
+                if unzip -p "$f" '*gradle.properties' 2>/dev/null | grep -qE '^minecraft_version=26\.3[[:space:]]*$'; then
+                  echo "$(git log -1 --format=%ct -- "$f") $f"
+                fi
+              done | sort -rn | head -1 | cut -d' ' -f2-)
+          if [ -z "$Z" ]; then echo "Repo me 26.3 wala koi .zip nahi mila"; exit 1; fi
+          echo "Zip: $Z"
+          rm -rf _work && mkdir _work
+          unzip -q "$Z" -d _work
+          B=$(find _work -name build.gradle -not -path '*/node_modules/*' | head -1)
+          if [ -z "$B" ]; then echo "Zip ke andar build.gradle nahi mila"; find _work | head -40; exit 1; fi
+          echo "PROJ=$(dirname "$B")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.6.0'
+
+      - name: Latest Fabric API / Loader / Loom 1.17 (26.3) khud dhundo
+        working-directory: ${{ env.PROJ }}
+        run: |
+          M=https://maven.fabricmc.net/net/fabricmc
+          API=$(curl -fsSL $M/fabric-api/fabric-api/maven-metadata.xml | grep -oP '(?<=<version>)[^<]+\+26\.3(?=</version>)' | tail -1 || true)
+          LDR=$(curl -fsSL $M/fabric-loader/maven-metadata.xml | grep -oP '(?<=<release>)[^<]+' || true)
+          LOOM=$(curl -fsSL $M/fabric-loom/maven-metadata.xml | grep -oP '(?<=<version>)1\.17\.[0-9]+(?=</version>)' | sort -V | tail -1 || true)
+          LOOM=${LOOM:-1.17-SNAPSHOT}
+          echo "Fabric API: '$API'  Loader: '$LDR'  Loom: '$LOOM'"
+          if [ -n "$API" ]; then sed -i "s/^fabric_api_version=.*/fabric_api_version=$API/" gradle.properties; fi
+          if [ -n "$LDR" ]; then sed -i "s/^loader_version=.*/loader_version=$LDR/" gradle.properties; fi
+          sed -i "s/^loom_version=.*/loom_version=$LOOM/" gradle.properties
+          cat gradle.properties
+
+      - name: Build
+        working-directory: ${{ env.PROJ }}
+        run: gradle build --no-daemon --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build-log.txt"; exit ${PIPESTATUS[0]}
+
+      - name: Errors ka chhota summary
+        if: always()
+        run: |
+          {
+            echo '## Compile errors (unique)'
+            echo '```'
+            grep -E "error:|symbol:|location:" build-log.txt 2>/dev/null | sed -E 's#.*/src/main/java/##' | awk '!seen[$0]++' | head -150
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Jar check (mixin json)
+        if: always()
+        run: |
+          J=$(find "$PROJ/build/libs" -name '*.jar' ! -name '*-sources.jar' ! -name '*-dev.jar' 2>/dev/null | head -1)
+          {
+            echo '## Jar check'
+            echo "jar: $J"
+            if [ -n "$J" ]; then
+              echo '```'
+              unzip -l "$J" | grep -i -E 'mixins.json|fabric.mod.json' || echo 'mixins.json NOT FOUND'
+              unzip -p "$J" guirec.mixins.json | head -12
+              unzip -p "$J" fabric.mod.json | grep -m1 '"version"'
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build log (error aaye to yahan se dekho)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build-log.txt
+          if-no-files-found: ignore
+
+      - name: Verify ke liye jars jama karo
+        if: always()
+        run: |
+          mkdir -p vc
+          find ~/.gradle/caches/fabric-loom -name '*.jar' \( -iname '*minecraft*' -o -iname '*mojang*' -o -iname '*merged*' \) -not -name '*sources*' -exec cp {} vc/ \; 2>/dev/null || true
+          find ~/.gradle/caches/modules-2/files-2.1 -name '*.jar' -not -name '*sources*' -not -name '*javadoc*' -exec cp -n {} vc/ \; 2>/dev/null || true
+          cd vc && ls | wc -l && zip -qr ../verify-classpath.zip . || true
+
+      - name: verify-classpath.zip
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-classpath
+          path: verify-classpath.zip
+          if-no-files-found: ignore
+
+      - name: Jar (sources/dev jar chhodke)
+        run: |
+          mkdir -p dist
+          find "$PROJ/build/libs" -name '*.jar' ! -name '*-sources.jar' ! -name '*-dev.jar' -exec cp {} dist/ \;
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guirec-mod-26.3
+          path: dist/*.jar
+
+      # Phone se download karna aasan: Releases me jar mil jayegi
+      - name: Release banao
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-26.3-${{ github.run_number }}
+          name: LMC Recorder 26.3 - build ${{ github.run_number }}
+          files: dist/*.jar
